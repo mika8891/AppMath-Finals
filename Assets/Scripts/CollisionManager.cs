@@ -81,6 +81,12 @@ public class CollisionManager : MonoBehaviour
         _colliders.Remove(id);
     }
 
+    public void ClearAll()
+    {
+        _colliders.Clear();
+        nextID = 0;
+    }
+
     public void UpdateMatrix(int id, Matrix4x4 matrix)
     {
         if (_colliders.TryGetValue(id, out AABBBounds bounds))

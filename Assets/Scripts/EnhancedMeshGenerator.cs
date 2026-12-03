@@ -1,61 +1,162 @@
+using System.Collections.Generic;
 using UnityEngine;
 
-// Only job: read Inspector settings, build the pieces (mesh, world, player, renderer),
-// and drive them from Start()/Update(). See GameplaySystems_README.md for how they fit together.
 public class EnhancedMeshGenerator : MonoBehaviour
 {
-    [Header("Rendering")]
-    public Material material;
-    public int instanceCount = 100;
+    [Header("Base Material (GPU Instancing Enabled)")]
+    public Material baseMaterial;
+
+    [Header("Optional Custom Meshes")]
+    public Mesh powerupMesh;
+
+
+    [Header("Optional Custom Materials per Type")]
+    public Material playerMaterial;
+    public Material solidMaterial;
+    public Material enemyMaterial;
+    public Material powerupMaterial;
+    public Material instakillMaterial;
+    public Material goalMaterial;
+    public Material fireballMaterial;
+
+    [Header("Box Dimensions")]
     public float width = 1f;
     public float height = 1f;
     public float depth = 1f;
 
     [Header("Player")]
-    public float movementSpeed = 5f;
-    public float gravity = 9.8f;
+    public float movementSpeed = 7f;
+    public float jumpForce = 16.5f;
+    public float upwardGravity = 30f;
+    public float fallGravity = 14f;
+    [Range(0f, 1f)] public float airSpeedMultiplier = 0.5f;
 
     [Header("Camera")]
     public PlayerCameraFollow cameraFollow;
-
-    [Header("World Layout")]
-    [Tooltip("Player, ground, and random boxes all share this Z so the scene stays on one plane.")]
     public float constantZPosition = 0f;
-    public float minX = -50f;
-    public float maxX = 50f;
-    public float minY = -50f;
-    public float maxY = 50f;
 
-    [Header("Ground")]
-    public float groundY = -20f;
-    public float groundWidth = 200f;
-    public float groundDepth = 200f;
+    [Header("Camera Culling")]
+    [Range(-1f, 1f)] public float cullDotThreshold = 0.45f;
+    public int CulledBoxCount { get; private set; }
+    private readonly List<Matrix4x4> culledBuffer = new List<Matrix4x4>();
 
     private BoxWorld world;
     private PlayerController player;
-    private InstancedBoxRenderer boxRenderer;
+
+    private InstancedBoxRenderer playerRenderer;
+    private InstancedBoxRenderer solidRenderer;
+    private InstancedBoxRenderer enemyRenderer;
+    private InstancedBoxRenderer powerupRenderer;
+    private InstancedBoxRenderer instakillRenderer;
+    private InstancedBoxRenderer goalRenderer;
+    private InstancedBoxRenderer fireballRenderer;
 
     void Start()
     {
+        Mesh mesh = CubeMeshBuilder.Build(width, height, depth);
+        Mesh pMesh = powerupMesh != null ? powerupMesh : mesh;
+
+        CollisionManager.Instance.ClearAll();
         SetupCamera();
 
-        Mesh mesh = CubeMeshBuilder.Build(width, height, depth);
-        boxRenderer = new InstancedBoxRenderer(mesh, material);
+        playerRenderer = new InstancedBoxRenderer(mesh, ResolveMaterial(playerMaterial, new Color(0.15f, 0.55f, 1f)));
+        solidRenderer = new InstancedBoxRenderer(mesh, ResolveMaterial(solidMaterial, new Color(0.25f, 0.72f, 0.35f)));
+        enemyRenderer = new InstancedBoxRenderer(mesh, ResolveMaterial(enemyMaterial, new Color(0.9f, 0.2f, 0.2f)));
+        powerupRenderer = new InstancedBoxRenderer(mesh, ResolveMaterial(powerupMaterial, new Color(1f, 0.85f, 0.1f)));
+        instakillRenderer = new InstancedBoxRenderer(mesh, ResolveMaterial(instakillMaterial, new Color(0.12f, 0.12f, 0.12f)));
+        goalRenderer = new InstancedBoxRenderer(mesh, ResolveMaterial(goalMaterial, new Color(0.75f, 0.25f, 0.95f)));
+        fireballRenderer = new InstancedBoxRenderer(mesh, ResolveMaterial(fireballMaterial, new Color(1f, 0.45f, 0.05f)));
 
-        world = new BoxWorld(width, height, depth);
+        world = new BoxWorld(width, height, depth, constantZPosition);
 
-        Vector3 playerStart = new Vector3(0, 10, constantZPosition);
+        Vector3 playerStart = new Vector3(0f, 1f, constantZPosition);
         world.CreatePlayer(playerStart);
-        world.CreateGround(new Vector3(0, groundY, constantZPosition), groundWidth, groundDepth);
-        world.SpawnRandomBoxes(instanceCount - 2, new Vector2(minX, maxX), new Vector2(minY, maxY), constantZPosition);
+        world.BuildDefaultLevel();
 
-        player = new PlayerController(world, cameraFollow, playerStart, movementSpeed, gravity);
+        player = new PlayerController(
+            world,
+            cameraFollow,
+            playerStart,
+            movementSpeed,
+            jumpForce,
+            upwardGravity,
+            fallGravity,
+            airSpeedMultiplier);
+
+        GetComponent<GameHUD>()?.Bind(player, this);
     }
 
     void Update()
     {
-        player.Tick(Time.deltaTime);
-        boxRenderer.Render(world.Matrices);
+        if (player == null || world == null) return;
+
+        if (!player.IsDead && !player.HasWon)
+        {
+            player.Tick(Time.deltaTime);
+            world.TickEntities(Time.deltaTime);
+        }
+
+        CulledBoxCount = 0;
+        RenderWithCulling(playerRenderer, world.PlayerMatrices);
+        RenderWithCulling(solidRenderer, world.SolidMatrices);
+        RenderWithCulling(enemyRenderer, world.EnemyMatrices);
+        RenderWithCulling(powerupRenderer, world.PowerupMatrices);
+        RenderWithCulling(instakillRenderer, world.InstakillMatrices);
+        RenderWithCulling(goalRenderer, world.GoalMatrices);
+        fireballRenderer.Render(world.FireballMatrices);
+
+    }
+
+    private void RenderWithCulling(InstancedBoxRenderer renderer, List<Matrix4x4> source)
+    {
+        Camera cam = Camera.main;
+        if (cam == null)
+        {
+            renderer.Render(source);
+            return;
+        }
+
+        Vector3 camPos = cam.transform.position;
+        Vector3 camForward = cam.transform.forward;
+
+         culledBuffer.Clear();
+        for (int i = 0; i < source.Count; i++)
+        {
+            Matrix4x4 m = source[i];
+
+            // Check Matrix4x4.zero directly before touching lossyScale (avoids ValidTRS assertion)
+            if (m == Matrix4x4.zero)
+            {
+                culledBuffer.Add(Matrix4x4.zero);
+                continue;
+            }
+
+            Vector3 boxPos = m.GetPosition();
+            Vector3 toBox = (boxPos - camPos).normalized;
+            float dot = Vector3.Dot(camForward, toBox);
+
+            if (dot < cullDotThreshold)
+            {
+                culledBuffer.Add(Matrix4x4.TRS(boxPos, m.rotation, Vector3.zero));
+                CulledBoxCount++;
+            }
+            else
+            {
+                culledBuffer.Add(m);
+            }
+        }
+
+        renderer.Render(culledBuffer);
+    }
+
+    private Material ResolveMaterial(Material assigned, Color fallbackColor)
+    {
+        if (assigned != null) return assigned;
+
+        Material mat = new Material(baseMaterial);
+        mat.color = fallbackColor;
+        mat.enableInstancing = true;
+        return mat;
     }
 
     private void SetupCamera()
@@ -73,20 +174,13 @@ public class EnhancedMeshGenerator : MonoBehaviour
         }
         else
         {
-            // No camera in the scene yet — create one so the sample still runs.
             GameObject cameraObj = new GameObject("PlayerCamera");
             Camera cam = cameraObj.AddComponent<Camera>();
             cameraFollow = cameraObj.AddComponent<PlayerCameraFollow>();
             cam.tag = "MainCamera";
         }
 
-        cameraFollow.offset = new Vector3(0, 0, -15);
-        cameraFollow.smoothSpeed = 0.1f;
-    }
-
-    // Hook this up to a button to test spawning more boxes at runtime.
-    public void AddRandomBox()
-    {
-        world.AddRandomBox(new Vector2(minX, maxX), new Vector2(minY, maxY), constantZPosition);
+        cameraFollow.offset = new Vector3(0f, 1.5f, -15f);
+        cameraFollow.smoothSpeed = 0.12f;
     }
 }
